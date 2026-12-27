@@ -1,0 +1,18 @@
+[Unit]
+Description=MMDVM-Host, channel %i
+Documentation=file:///usr/share/dixiedmr/STATION.md
+After=mmdvm-iq@%i.service mosquitto.service network-online.target
+Wants=network-online.target
+BindsTo=mmdvm-iq@%i.service
+PartOf=mmdvm.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+RuntimeDirectory=mmdvm
+RuntimeDirectoryPreserve=yes
+WorkingDirectory=/var/lib/mmdvm
+ExecStart=/usr/local/bin/MMDVM-Host /etc/mmdvm/MMDVM-Host-%i.ini
+Restart=on-failure
+RestartSec=5

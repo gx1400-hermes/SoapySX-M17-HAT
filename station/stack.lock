@@ -1,0 +1,8 @@
+# Revisions the station layer was built and tested with, from the DixieDMR A7Z image.
+# MMDVM-Multi channel-levels: per-channel power reports, used by the dashboard
+MMDVM-Multi=f5f93fe636681c4c20bd22aeff28a29d71aea858
+M17Gateway=c72b989248b14005215469aa24eccc120b46efaa
+DMRGateway=d75d466c4bb4168a67ea6b36b006a05865b87f97
+P25Clients=32989c677bc2a3dac96600a1ff597ff3d692631a
+YSFClients=405aa74796808b43ada3bf99d85bb29b4f84c05a
+FMGateway=02d7bd0de67bbe03deb3c363de092e289a1c043b

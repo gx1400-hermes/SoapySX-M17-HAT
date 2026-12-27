@@ -1,0 +1,19 @@
+[Unit]
+Description=MMDVM-Multi SDR channelizer (SX1255 HAT)
+Documentation=file:///usr/share/dixiedmr/STATION.md
+After=network.target mosquitto.service sound.target
+Wants=mosquitto.service
+PartOf=mmdvm.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+SupplementaryGroups=audio spi gpio
+ExecStart=/usr/local/bin/MMDVM-Multi /etc/mmdvm/MMDVM-Multi.ini
+Restart=on-failure
+RestartSec=5
+Nice=-10
+# The A55 cores deliver TX samples late with seven channels; use the A76 cores.
+CPUAffinity=6 7
+LimitRTPRIO=95

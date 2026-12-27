@@ -1,0 +1,12 @@
+[Unit]
+Description=Restart the MMDVM stack if the SX1255 sample stream has stalled
+After=mmdvm-multi.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mmdvm-stall-watchdog
+StateDirectory=mmdvm-stall-watchdog
+TimeoutStartSec=8min
+# The journal is small: log stalls (notice), not every healthy run (info).
+SyslogLevel=notice
+LogLevelMax=notice

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#081012">
+  <title>MMDVM Operations</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div><p class="eyebrow">RF OPERATIONS</p><h1>MMDVM Multi</h1></div>
+    <div class="head-status"><span id="clock">--:--:--</span><span id="overall" class="pill waiting">CONNECTING</span></div>
+  </header>
+  <main>
+    <section id="channels" class="channels" aria-label="RF channels"></section>
+    <section class="grid primary">
+      <article class="panel span2"><div class="panel-head"><h2>Recent traffic</h2><span id="callCount" class="muted">—</span></div><div id="calls" class="calls"></div></article>
+      <article class="panel"><div class="panel-head"><h2>Airtime</h2><span class="muted">RX + TX</span></div><div id="airtime" class="airtime"></div></article>
+      <article class="panel"><div class="panel-head"><h2>Top destinations</h2><span class="muted">24 hours</span></div><div id="destinations" class="destinations"></div></article>
+    </section>
+    <section class="grid health">
+      <article class="panel health-panel"><h2>System health</h2><div id="system" class="system"></div></article>
+      <article class="panel health-panel"><h2>Signal quality <span class="muted">· BER, SNR and noise floor</span></h2><div id="signal" class="signal"></div></article>
+    </section>
+  </main>
+  <footer><span>Passive telemetry · refreshes every 3 seconds</span><a href="/metrics">Prometheus metrics ↗</a></footer>
+  <script src="/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+[Unit]
+Description=Passive MMDVM MQTT monitor and Prometheus exporter
+After=network-online.target mosquitto.service
+Wants=network-online.target
+ConditionPathExists=/etc/mmdvm-monitor/channels.toml
+
+[Service]
+Type=simple
+User=mmdvm-monitor
+Group=mmdvm-monitor
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/mmdvm-monitor
+StateDirectory=mmdvm-monitor
+StateDirectoryMode=0750
+UMask=0027
+ExecStart=/usr/bin/python3 /opt/mmdvm-monitor/mmdvm_monitor.py --config /etc/mmdvm-monitor/channels.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

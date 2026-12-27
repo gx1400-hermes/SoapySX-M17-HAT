@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -I
+"""Detect a stalled SX1255 sample stream under MMDVM-Multi, save evidence, restart the stack.
+
+systemd and the Prometheus exporter both reported "up" through a stall that
+silenced every channel for days, so this looks at
+the ALSA pointers. While the radio works, all four of them (RX and TX, hardware
+and application) advance at SampleRate, even when no channel is transmitting.
+
+Run from mmdvm-stall-watchdog.timer. A stall must show in every one of CHECKS
+consecutive windows. Nothing is done unless mmdvm.target and mmdvm-multi are
+both active and Multi has been up for MIN_UPTIME, so stopping the station by
+hand is respected. At most MAX_RESTARTS restarts are made per RESTART_WINDOW;
+after that it only logs, because a restart is evidently not helping.
+
+  mmdvm-stall-watchdog             check, and recover if stalled
+  mmdvm-stall-watchdog --dry-run   check and report only; exit 1 if stalled
+  --status-dir DIR                 read rx/status and tx/status from DIR (tests)
+"""
+import argparse
+import gzip
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MULTI_INI = Path("/etc/mmdvm/MMDVM-Multi.ini")
+CARD = Path("/proc/asound/SX1255")
+STATE = Path("/var/lib/mmdvm-stall-watchdog/restarts.json")
+CAPTURES = Path("/var/lib/mmdvm-stall-watchdog/captures")
+CHECKS, WINDOW = 3, 5.0          # three consecutive 5 s windows
+LOW, HIGH = 0.5, 1.5             # allowed pointer rate, relative to SampleRate
+MIN_UPTIME = 60
+MAX_RESTARTS, RESTART_WINDOW = 3, 6 * 3600
+KEEP_CAPTURES = 10
+
+
+def run(*command, timeout=30):
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def sample_rate():
+    match = re.search(r"^SampleRate=(\d+)", MULTI_INI.read_text(), re.M)
+    if not match:
+        raise SystemExit(f"no SampleRate in {MULTI_INI}")
+    return int(match.group(1))
+
+
+def read_pointers(paths):
+    """{'rx hw': n, ...}; a closed or stopped stream has no entry."""
+    values = {}
+    for name, path in paths.items():
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        if not re.search(r"^state:\s*RUNNING", text, re.M):
+            continue
+        for label, key in (("hw", "hw_ptr"), ("app", "appl_ptr")):
+            match = re.search(rf"^{key}\s*:\s*(\d+)", text, re.M)
+            if match:
+                values[f"{name} {label}"] = int(match.group(1))
+    return values
+
+
+def problems(before, after, elapsed, rate):
+    found = []
+    for name in ("rx hw", "rx app", "tx hw", "tx app"):
+        if name not in before or name not in after:
+            found.append(f"{name}: stream not running")
+            continue
+        speed = (after[name] - before[name]) / elapsed
+        if not LOW * rate <= speed <= HIGH * rate:
+            found.append(f"{name}: {speed:.0f}/s, expected {rate}/s")
+    return found
+
+
+def check(paths, rate, window=WINDOW):
+    """Problems from the last window, or [] as soon as one window is healthy."""
+    before, start = read_pointers(paths), time.monotonic()
+    found = []
+    for _ in range(CHECKS):
+        time.sleep(window)
+        after, now = read_pointers(paths), time.monotonic()
+        found = problems(before, after, now - start, rate)
+        if not found:
+            return []
+        before, start = after, now
+    return found
+
+
+def multi_pid_if_settled():
+    """MMDVM-Multi's PID when the stack is meant to be running and past startup, else 0."""
+    if run("systemctl", "is-active", "mmdvm.target", "mmdvm-multi.service").stdout.split() != ["active", "active"]:
+        return 0
+    shown = run("systemctl", "show", "mmdvm-multi.service", "-p", "MainPID", "-p", "ActiveEnterTimestampMonotonic").stdout
+    fields = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    uptime = time.monotonic() - int(fields["ActiveEnterTimestampMonotonic"]) / 1e6
+    return int(fields["MainPID"]) if uptime >= MIN_UPTIME else 0
+
+
+def capture(paths, pid, found, root=CAPTURES):
+    """Save what is lost on restart or journal rotation. Never stops the recovery."""
+    target = root / time.strftime("%Y%m%d-%H%M%S")
+    try:
+        target.mkdir(parents=True, mode=0o700)
+    except OSError as error:
+        print(f"cannot create {target}: {error}")
+        return None
+
+    def save(name, produce):
+        try:
+            data = produce()
+            (target / name).write_bytes(data if isinstance(data, bytes) else data.encode())
+        except Exception as error:      # evidence is best-effort
+            print(f"capture of {name} failed: {error}")
+
+    def alsa():
+        text = ""
+        for _ in range(3):
+            text += f"== {time.time()}\n"
+            for path in paths.values():
+                for item in (path, path.with_name("hw_params")):
+                    text += f"-- {item}\n{item.read_text() if item.exists() else 'missing'}\n"
+            time.sleep(1)
+        return text
+
+    def threads():
+        text = Path(f"/proc/{pid}/status").read_text()
+        for task in sorted(Path(f"/proc/{pid}/task").iterdir()):
+            text += f"== {task.name}\n" + (task / "stack").read_text()
+        return text
+
+    save("problems.txt", lambda: "\n".join(found) + "\n")
+    save("alsa.txt", alsa)
+    save("threads.txt", threads)
+    save("interrupts.txt", lambda: Path("/proc/interrupts").read_text())
+    save("dmesg.txt", lambda: run("dmesg", "-T").stdout)
+    save("ps.txt", lambda: run("ps", "-eLo", "pid,tid,cls,rtprio,psr,pcpu,rss,comm", "--sort=-pcpu").stdout)
+    save("journal.gz", lambda: gzip.compress(
+        run("journalctl", "-b", "--no-pager", "-o", "short-iso", timeout=60).stdout.encode()))
+
+    for old in sorted(p for p in root.iterdir() if re.fullmatch(r"\d{8}-\d{6}", p.name))[:-KEEP_CAPTURES]:
+        shutil.rmtree(old, ignore_errors=True)
+    return target
+
+
+def recent_restarts(now):
+    try:
+        return [t for t in json.loads(STATE.read_text()) if 0 <= now - t < RESTART_WINDOW]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--status-dir", type=Path)
+    args = parser.parse_args()
+    if args.status_dir and not args.dry_run:
+        parser.error("--status-dir needs --dry-run")
+
+    if args.status_dir:
+        paths, pid = {d: args.status_dir / d / "status" for d in ("rx", "tx")}, os.getpid()
+    else:
+        paths = {"rx": CARD / "pcm0c/sub0/status", "tx": CARD / "pcm0p/sub0/status"}
+        pid = multi_pid_if_settled()
+        if not pid:
+            if args.dry_run:
+                print("not checked: the stack is stopped or still starting")
+            return 0
+
+    found = check(paths, sample_rate())
+    if not found:
+        if args.dry_run:
+            print("healthy")
+        return 0
+    print("SX1255 stream stalled: " + "; ".join(found))
+    if args.dry_run:
+        return 1
+
+    if multi_pid_if_settled() != pid:
+        print("the stack was stopped or restarted during the check; leaving it alone")
+        return 0
+
+    now = time.time()
+    restarts = recent_restarts(now)
+    if len(restarts) >= MAX_RESTARTS:
+        print(f"already restarted {len(restarts)} times in {RESTART_WINDOW // 3600} h; not restarting again")
+        return 1
+
+    print(f"evidence saved in {capture(paths, pid, found)}")
+    STATE.write_text(json.dumps(restarts + [now]))
+    # try-restart does nothing if someone stopped the target in the meantime.
+    result = run("systemctl", "try-restart", "mmdvm.target", timeout=240)
+    if result.returncode:
+        print(f"restart failed: {result.stderr.strip()}")
+        return 1
+    print("restarted mmdvm.target")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
