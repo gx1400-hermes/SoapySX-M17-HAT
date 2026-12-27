@@ -1,0 +1,15 @@
+[Unit]
+Description=MMDVM-IQ modem, channel %i
+Documentation=file:///usr/share/dixiedmr/STATION.md
+After=mmdvm-multi.service mosquitto.service
+BindsTo=mmdvm-multi.service
+PartOf=mmdvm.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+ExecStart=/usr/local/bin/MMDVM-IQ /etc/mmdvm/MMDVM-IQ-%i.ini
+Restart=on-failure
+RestartSec=5
+Nice=-5

@@ -226,9 +226,12 @@ See [seven-channel operation](docs/SEVEN_CHANNEL.md),
 | `config/templates/` | callsign-neutral MMDVM templates |
 | `config/site.example.ini` | local station/radio settings example |
 | `tools/` | supervisor and RF diagnostic utilities |
+| `station/` | systemd station layer with network gateways and dashboard ([guide](station/README.md)) |
 | `docs/` | setup, testing and implementation notes |
 
 ## Licensing
 
 The integration scripts and documentation in this repository are MIT licensed.
 Each submodule retains its own license; notably, the MMDVM projects are GPLv2.
+The templates in `station/templates/` are based on the GPLv2 sample
+configurations of the MMDVM projects and G4KLX's gateways.

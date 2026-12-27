@@ -1,0 +1,353 @@
+#!/usr/bin/python3 -I
+"""Write the MMDVM station configuration from /etc/dixiedmr/station.ini.
+
+  dixiedmr-configure --check     validate and show the channel plan, change nothing
+  dixiedmr-configure             also write /etc/mmdvm and the dashboard settings
+  dixiedmr-configure --out DIR   write everything under DIR instead (no root needed)
+
+This never starts the radio and never enables it at boot. Hand edits to the
+generated files are overwritten by the next run; change station.ini instead.
+"""
+import argparse
+import configparser
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+
+SHARE = Path("/usr/share/dixiedmr")
+CONFIG = Path("/etc/dixiedmr/station.ini")
+OFFSETS = (0, 25_000, 50_000, 75_000, -25_000, -50_000, -75_000)
+HOST_SECTION = {"M17": "M17", "DMR": "DMR", "P25": "P25", "YSF": "System Fusion", "FM": "FM"}
+GATEWAY = {"M17": "M17Gateway", "DMR": "DMRGateway", "P25": "P25Gateway", "YSF": "YSFGateway", "FM": "FMGateway"}
+NETWORK_KEY = {"M17": "reflector", "DMR": "server", "P25": "talkgroup", "YSF": "reflector", "FM": "usrp"}
+CHANNEL_KEYS = {
+    "M17": {"mode", "reflector", "module"},
+    "DMR": {"mode", "color_code", "server", "network_name", "password", "id_suffix"},
+    "P25": {"mode", "nac", "talkgroup"},
+    "YSF": {"mode", "reflector"},
+    "FM": {"mode", "ctcss", "usrp"},
+}
+GENERATED = re.compile(r"(MMDVM-Host|MMDVM-IQ|M17Gateway|DMRGateway|P25Gateway|YSFGateway|FMGateway)-\d\.ini")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def number(section, key, low, high, default=None):
+    text = section.get(key, None if default is None else str(default))
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        raise ConfigError(f"[{section.name}] {key} must be a whole number") from None
+    if not low <= value <= high:
+        raise ConfigError(f"[{section.name}] {key} must be {low} to {high}")
+    return value
+
+
+def word(section, key, pattern, what):
+    value = section.get(key, "").strip()
+    if not re.fullmatch(pattern, value):
+        raise ConfigError(f"[{section.name}] {key} must be {what}")
+    return value
+
+
+def load(path):
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=None)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            parser.read_file(handle)
+        station, radio = parser["station"], parser["radio"]
+    except (OSError, configparser.Error, KeyError) as error:
+        raise ConfigError(f"cannot read {path}: {error}") from error
+
+    callsign = station.get("callsign", "").strip().upper()
+    if not re.fullmatch(r"(?=.*\d)(?=.*[A-Z])[A-Z0-9]{3,8}", callsign) or callsign == "N0CALL":
+        raise ConfigError("[station] callsign must be your own callsign")
+    site = {"callsign": callsign, "dmr_id": number(station, "dmr_id", 0, 9_999_999, 0)}
+
+    # The SX1255 covers 400-510 MHz. This is a hardware limit, not permission to transmit.
+    for key in ("rx_base_hz", "tx_base_hz"):
+        site[key] = number(radio, key, 400_075_000, 509_925_000)
+    if site["rx_base_hz"] == site["tx_base_hz"]:
+        raise ConfigError("[radio] rx_base_hz and tx_base_hz must differ: the HAT receives while it transmits")
+    site["sample_rate"] = number(radio, "sample_rate", 250_000, 300_000)
+    if site["sample_rate"] not in (250_000, 300_000):
+        raise ConfigError("[radio] sample_rate must be 250000 or 300000")
+    for key, high, step, default in (("rx_lna_gain_db", 48, 6, 36), ("rx_pga_gain_db", 30, 2, 14),
+                                     ("tx_dac_gain_db", 9, 3, 0), ("tx_mixer_gain_db", 30, 2, 28)):
+        site[key] = number(radio, key, 0, high, default)
+        if site[key] % step:
+            raise ConfigError(f"[radio] {key} must be a multiple of {step}")
+    listen = parser.get("dashboard", "listen", fallback="127.0.0.1").strip()
+    if listen not in ("127.0.0.1", "0.0.0.0"):
+        raise ConfigError("[dashboard] listen must be 127.0.0.1 or 0.0.0.0")
+    site["listen"] = listen
+
+    names = [name for name in parser.sections() if name.startswith("channel")]
+    if not 1 <= len(names) <= 7 or sorted(names) != [f"channel {n}" for n in range(1, len(names) + 1)]:
+        raise ConfigError("channels must be [channel 1] to at most [channel 7], without gaps")
+    channels = [channel(parser[f"channel {n}"], n, site) for n in range(1, len(names) + 1)]
+    logins = [(c["server"].lower(), c["login"]) for c in channels if c["mode"] == "DMR" and c["network"]]
+    if len(set(logins)) != len(logins):
+        raise ConfigError("two DMR channels log in to the same server with the same ID; give each its own id_suffix")
+    return site, channels
+
+
+def channel(section, n, site):
+    mode = section.get("mode", "").strip().upper()
+    if mode not in HOST_SECTION:
+        raise ConfigError(f"[{section.name}] mode must be one of {', '.join(HOST_SECTION)}")
+    unknown = set(section) - CHANNEL_KEYS[mode]
+    if unknown:
+        raise ConfigError(f"[{section.name}] unknown setting for {mode}: {', '.join(sorted(unknown))}")
+    c = {"n": n, "mode": mode, "rx": site["rx_base_hz"] + OFFSETS[n - 1], "tx": site["tx_base_hz"] + OFFSETS[n - 1],
+         "network": bool(section.get(NETWORK_KEY[mode], "").strip()), "label": "local only"}
+    if mode in ("DMR", "YSF") and site["dmr_id"] < 1_000_000:
+        raise ConfigError(f"[{section.name}] needs your 7-digit dmr_id in [station]")
+    if mode == "DMR":
+        c["color_code"] = number(section, "color_code", 0, 15, 1)
+    elif mode == "P25":
+        c["nac"] = section.get("nac", "293").strip()
+        if not re.fullmatch(r"[0-9A-Fa-f]{3}", c["nac"]):
+            raise ConfigError(f"[{section.name}] nac must be three hex digits")
+    elif mode == "FM":
+        c["ctcss"] = word(section, "ctcss", r"\d{2,3}\.\d", "a tone such as 88.5")
+        usrp = section.get("usrp", "no").strip().lower()
+        if usrp not in ("yes", "no", ""):
+            raise ConfigError(f"[{section.name}] usrp must be yes or no")
+        c["network"] = usrp == "yes"
+    if not c["network"]:
+        return c
+    if mode == "M17":
+        reflector = word(section, "reflector", r"[A-Z0-9]{3}-[A-Z0-9]{3}", "a name such as M17-M17")
+        c["reflector"] = f"{reflector}_{word(section, 'module', r'[A-Z]', 'one letter, A to Z')}"
+        c["label"] = c["reflector"]
+    elif mode == "DMR":
+        c["server"] = word(section, "server", r"[A-Za-z0-9.-]+", "a host name")
+        c["password"] = section.get("password", "").strip()
+        if not c["password"] or not c["password"].isprintable() or '"' in c["password"]:
+            raise ConfigError(f"[{section.name}] password is missing or contains a double quote")
+        suffix = section.get("id_suffix", "").strip()
+        if not re.fullmatch(r"(\d\d)?", suffix):
+            raise ConfigError(f"[{section.name}] id_suffix must be two digits")
+        c["login"] = f"{site['dmr_id']}{suffix}"
+        c["name"] = re.sub(r"[^A-Za-z0-9_-]", "_", section.get("network_name", "").strip() or c["server"].split(".")[0])
+        c["label"] = c["name"]
+    elif mode == "P25":
+        c["talkgroup"] = str(number(section, "talkgroup", 1, 65535))
+        c["label"] = f"TG {c['talkgroup']}"
+    elif mode == "YSF":
+        c["reflector"] = word(section, "reflector", r"[^\s#\"][^#\"]{0,40}", "a reflector name")
+        c["label"] = c["reflector"]
+    else:
+        c["label"] = "USRP"
+    return c
+
+
+def ports(c):
+    """Local UDP ports. The Host and gateway of a channel each use the other's."""
+    n = c["n"]
+    host, gateway = {"M17": (17001 + 10 * n, 17000 + 10 * n), "DMR": (62032 + 100 * n, 62031 + 100 * n),
+                     "P25": (32010 + n, 32030 + n), "YSF": (3200 + n, 4200 + n), "FM": (20130 + n, 20140 + n)}[c["mode"]]
+    return {"iq": 3332 + 2 * n, "host": 3333 + 2 * n, "multi": 48199 + n, "iq_multi": 48099 + n,
+            "net": host, "gateway": gateway}
+
+
+def render(text, changes, source):
+    """Replace values in an INI, failing if the template lacks any of them."""
+    section, seen, output = "", set(), []
+    for line in text.splitlines():
+        header = re.match(r"\[(.+)\]", line)
+        if header:
+            section = header.group(1)
+        elif "=" in line and not line.startswith("#"):
+            key = line.split("=", 1)[0].strip()
+            if (section, key) in changes:
+                line = f"{key}={changes[section, key]}"
+                seen.add((section, key))
+        output.append(line)
+    missing = set(changes) - seen
+    if missing:
+        raise ConfigError(f"template {source} lacks {sorted(missing)}")
+    return "\n".join(output) + "\n"
+
+
+def host_changes(site, c, p):
+    section = HOST_SECTION[c["mode"]]
+    changes = {("General", "Callsign"): site["callsign"], ("General", "Id"): site["dmr_id"],
+               ("General", "Duplex"): int(c["mode"] == "DMR"), ("MQTT", "Name"): f"mmdvmhost-{c['n']}",
+               ("Modem", "ModemPort"): p["iq"], ("Modem", "LocalPort"): p["host"],
+               ("Modem", "RXFrequency"): c["rx"], ("Modem", "TXFrequency"): c["tx"],
+               (f"{section} Network", "LocalPort"): p["net"], (f"{section} Network", "GatewayPort"): p["gateway"]}
+    for name in ("D-Star", "DMR", "System Fusion", "P25", "NXDN", "M17", "POCSAG", "FM"):
+        changes[name, "Enable"] = int(name == section)
+        changes[f"{name} Network", "Enable"] = int(name == section and c["network"])
+    if c["mode"] == "DMR":
+        changes["DMR", "ColorCode"] = c["color_code"]
+    elif c["mode"] == "P25":
+        changes["P25", "NAC"] = c["nac"]
+    elif c["mode"] == "FM":
+        changes["FM", "CTCSSFrequency"] = c["ctcss"]
+    return changes
+
+
+def gateway_changes(site, c, p):
+    n, mode = c["n"], c["mode"]
+    if mode == "FM":
+        return {("General", "Callsign"): site["callsign"], ("MQTT", "Name"): f"fmgateway-{n}",
+                ("Network", "LocalPort"): p["gateway"], ("Network", "RptPort"): p["net"],
+                ("USRP Network", "LocalPort"): c["usrp_ports"][0], ("USRP Network", "RemotePort"): c["usrp_ports"][1]}
+    changes = {("General", "RptPort"): p["net"], ("General", "LocalPort"): p["gateway"],
+               ("Info", "RXFrequency"): c["rx"], ("Info", "TXFrequency"): c["tx"],
+               ("Info" if mode == "DMR" else "General", "Callsign"): site["callsign"]}
+    if mode != "M17":
+        changes["MQTT", "Name"] = f"{GATEWAY[mode].lower()}-{n}"
+    if mode == "M17":
+        changes.update({("Network", "Port"): 17000 + n, ("Network", "Startup"): c["reflector"]})
+    elif mode == "DMR":
+        changes.update({("General", "Id"): site["dmr_id"], ("Info", "ColorCode"): c["color_code"],
+                        ("DMR Network 1", "Name"): c["name"], ("DMR Network 1", "Id"): c["login"],
+                        ("DMR Network 1", "Address"): c["server"], ("DMR Network 1", "Password"): f'"{c["password"]}"'})
+    elif mode == "P25":
+        changes.update({("Network", "Port"): 42100 + n, ("Network", "Static"): c["talkgroup"]})
+    elif mode == "YSF":
+        changes.update({("General", "Id"): site["dmr_id"], ("Network", "Startup"): c["reflector"],
+                        ("YSF Network", "Port"): 42200 + n})
+    return changes
+
+
+def monitor_toml(site, channels):
+    text = f"""# Generated by dixiedmr-configure
+[monitor]
+listen = "{site['listen']}"
+port = 9108
+log_level = "INFO"
+health_interval_seconds = 15
+mqtt_stale_seconds = 300
+active_stale_seconds = 120
+call_history_size = 500
+database_path = "/var/lib/mmdvm-monitor/calls.db"
+call_retention_days = 30
+multi_unit = "mmdvm-multi.service"
+
+[mqtt]
+host = "127.0.0.1"
+port = 1883
+keepalive = 60
+qos = 0
+client_id = "mmdvm-monitor"
+"""
+    for c in channels:
+        n = c["n"]
+        values = {"id": n, "name": f"CH{n}", "mode": c["mode"], "network": c["label"], "enabled": True,
+                  "mqtt_name": f"mmdvmhost-{n}", "mqtt_topic": f"mmdvmhost-{n}/json", "iq_mqtt_name": f"modem-{n}",
+                  "rx_frequency_hz": c["rx"], "tx_frequency_hz": c["tx"],
+                  "host_unit": f"mmdvmhost@{n}.service", "iq_unit": f"mmdvm-iq@{n}.service"}
+        if c["network"]:
+            values["gateway_unit"] = f"{GATEWAY[c['mode']].lower()}@{n}.service"
+        if c["mode"] == "M17":
+            values["decoder"] = "m17_adapter:decode"
+        text += "\n[[channels]]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in values.items())
+    return text
+
+
+def units(channels):
+    names = ["mmdvm-multi.service"]
+    for c in channels:
+        names += [f"mmdvm-iq@{c['n']}.service", f"mmdvmhost@{c['n']}.service"]
+        if c["network"]:
+            names.append(f"{GATEWAY[c['mode']].lower()}@{c['n']}.service")
+    return names
+
+
+def build(site, channels, templates):
+    read = lambda name: (templates / f"{name}.ini").read_text(encoding="utf-8")
+    files = {"etc/mmdvm/MMDVM-Multi.ini": render(read("MMDVM-Multi"), {
+        ("General", "Channels"): len(channels), ("Modem", "SampleRate"): site["sample_rate"],
+        ("Modem", "RxFrequency"): site["rx_base_hz"], ("Modem", "TxFrequency"): site["tx_base_hz"],
+        ("Modem", "RxLNAGain"): site["rx_lna_gain_db"], ("Modem", "RxPGAGain"): site["rx_pga_gain_db"],
+        ("Modem", "TxDACGain"): site["tx_dac_gain_db"], ("Modem", "TxMixerGain"): site["tx_mixer_gain_db"]}, "MMDVM-Multi")}
+    fm = 0
+    for c in channels:
+        n, p = c["n"], ports(c)
+        files[f"etc/mmdvm/MMDVM-IQ-{n}.ini"] = render(read("MMDVM-IQ"), {
+            ("MQTT", "Name"): f"modem-{n}", ("Host", "HostPort"): p["host"], ("Host", "LocalPort"): p["iq"],
+            ("Multi", "ModemPort"): p["multi"], ("Multi", "LocalPort"): p["iq_multi"]}, "MMDVM-IQ")
+        files[f"etc/mmdvm/MMDVM-Host-{n}.ini"] = render(read("MMDVM-Host"), host_changes(site, c, p), "MMDVM-Host")
+        if c["network"]:
+            if c["mode"] == "FM":   # the first FM channel gets the usual chan_usrp ports
+                c["usrp_ports"], fm = (34001 + 10 * fm, 32001 + 10 * fm), fm + 1
+            name = GATEWAY[c["mode"]]
+            files[f"etc/mmdvm/{name}-{n}.ini"] = render(read(name), gateway_changes(site, c, p), name)
+    files["etc/mmdvm-monitor/channels.toml"] = monitor_toml(site, channels)
+    wanted = units(channels)
+    files["etc/systemd/system/mmdvm.target.d/channels.conf"] = (
+        "# Generated by dixiedmr-configure\n[Unit]\n" + "".join(f"Wants={u}\n" for u in wanted))
+    return files
+
+
+def write(root, files, system):
+    old = root / "etc/mmdvm"
+    if old.is_dir():
+        for path in old.iterdir():
+            if GENERATED.fullmatch(path.name) and f"etc/mmdvm/{path.name}" not in files:
+                path.unlink()
+    for name, text in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.tmp")
+        temporary.unlink(missing_ok=True)
+        public = name.startswith("etc/systemd/")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(temporary, 0o644 if public else 0o640)
+        if system and not public:
+            shutil.chown(temporary, "root", "mmdvm-monitor" if "monitor" in name else "mmdvm")
+        os.replace(temporary, target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--templates", type=Path, default=SHARE / "templates")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    try:
+        site, channels = load(args.config)
+        files = build(site, channels, args.templates)
+        print(f"{site['callsign']}: {len(channels)} channel(s), {site['sample_rate']} samples/s")
+        print("Ch  Mode  RX MHz      TX MHz      Network")
+        for c in channels:
+            print(f"{c['n']:>2}  {c['mode']:<4}  {c['rx'] / 1e6:.6f}  {c['tx'] / 1e6:.6f}  {c['label']}")
+        if args.check:
+            return 0
+        if args.out:
+            write(args.out, files, system=False)
+            print(f"wrote {len(files)} files under {args.out}")
+            return 0
+        if os.geteuid() != 0:
+            raise ConfigError("run with sudo to write the system configuration")
+        write(Path("/"), files, system=True)
+        os.chmod(args.config, 0o600)
+    except (ConfigError, OSError, LookupError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print("""
+Written. The radio has not been started. When the HAT, antenna or dummy load and
+frequencies are ready:
+  sudo systemctl daemon-reload
+  sudo systemctl start dixiedmr-hosts.service      (download the reflector lists)
+  sudo systemctl start mmdvm-monitor.service       (dashboard on port 9108)
+  sudo systemctl start mmdvm.target                (THIS TRANSMITS)
+  sudo systemctl enable mmdvm.target               (also start at every boot)""")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

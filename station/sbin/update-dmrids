@@ -1,0 +1,109 @@
+#!/usr/bin/python3 -I
+"""Refresh the DMR ID lookup files in /etc/mmdvm from RadioID.net.
+
+Source: https://radioid.net/static/user.csv (RADIO_ID,CALLSIGN,FIRST_NAME,...),
+fetched with the RadioID API token header kept in
+/etc/update-dmrids/radioid-header (root-only, one line: "X-API-Token: <token>").
+
+Writes two files, each replaced atomically and only after the download passes
+sanity checks, so a failed or truncated download never leaves a broken or
+empty lookup file:
+
+  /etc/mmdvm/user.csv     RadioID's CSV as downloaded (names, city, country)
+  /etc/mmdvm/DMRIds.dat   classic headerless "ID<TAB>CALLSIGN<TAB>FIRST_NAME",
+                          which both MMDVM-Host (splits on comma/tab) and
+                          P25Gateway (splits on whitespace, 100-byte lines) read
+
+  update-dmrids               download and install now
+  update-dmrids --if-stale    exit 0 (update needed) when DMRIds.dat is missing
+                              or older than 24 hours, else exit 1; used as
+                              ExecCondition by update-dmrids-boot.service
+"""
+import csv
+import io
+import os
+import sys
+import tempfile
+import time
+import urllib.request
+
+URL = "https://radioid.net/static/user.csv"
+HEADER_FILE = "/etc/update-dmrids/radioid-header"
+CSV_TARGET = "/etc/mmdvm/user.csv"
+DAT_TARGET = "/etc/mmdvm/DMRIds.dat"
+MAX_AGE_SECONDS = 24 * 3600
+MIN_ENTRIES = 100_000          # RadioID lists well over 300,000 IDs
+USER_AGENT = "update-dmrids/1.2 (MMDVM ID lookup refresh)"
+
+
+def stale() -> bool:
+    try:
+        return time.time() - os.stat(DAT_TARGET).st_mtime > MAX_AGE_SECONDS
+    except FileNotFoundError:
+        return True
+
+
+def auth_header() -> tuple[str, str]:
+    with open(HEADER_FILE, encoding="utf-8") as handle:
+        name, _, value = handle.readline().partition(":")
+    if not name.strip() or not value.strip():
+        raise SystemExit(f"{HEADER_FILE} must contain one 'Header-Name: value' line")
+    return name.strip(), value.strip()
+
+
+def clean(value: str) -> str:
+    # One line per entry, free of the separators the readers split on.
+    return " ".join(value.replace("\t", " ").split())
+
+
+def install(target: str, data: bytes) -> None:
+    fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(target) + ".", dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, target)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--if-stale"]:
+        return 0 if stale() else 1
+    if sys.argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+
+    name, value = auth_header()
+    request = urllib.request.Request(URL, headers={"User-Agent": USER_AGENT, name: value})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        raw = response.read()
+
+    reader = csv.DictReader(io.StringIO(raw.decode("utf-8", errors="replace")))
+    if not reader.fieldnames or not {"RADIO_ID", "CALLSIGN"} <= set(reader.fieldnames):
+        print(f"unexpected header from {URL}: {reader.fieldnames}", file=sys.stderr)
+        return 1
+
+    lines = []
+    for row in reader:
+        radio_id = (row.get("RADIO_ID") or "").strip()
+        callsign = clean(row.get("CALLSIGN") or "").upper()
+        if not radio_id.isdigit() or not callsign or " " in callsign:
+            continue
+        first_name = clean(row.get("FIRST_NAME") or "")
+        # P25Gateway reads lines into a 100-byte buffer; keep entries short.
+        lines.append(f"{radio_id}\t{callsign}\t{first_name}"[:90] + "\n")
+
+    if len(lines) < MIN_ENTRIES:
+        print(f"only {len(lines)} valid entries from {URL}; keeping the current files", file=sys.stderr)
+        return 1
+
+    install(CSV_TARGET, raw)
+    install(DAT_TARGET, "".join(lines).encode("utf-8"))
+    print(f"installed {len(lines)} IDs into {DAT_TARGET} and the CSV into {CSV_TARGET} from {URL}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

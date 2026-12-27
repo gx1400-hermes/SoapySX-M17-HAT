@@ -1,0 +1,18 @@
+[Unit]
+Description=DMRGateway (DMR network link), channel %i
+Documentation=file:///usr/share/dixiedmr/STATION.md
+After=mmdvmhost@%i.service network-online.target
+Wants=network-online.target
+BindsTo=mmdvmhost@%i.service
+PartOf=mmdvm.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/var/lib/mmdvm
+# Let MMDVM-Host open its network port before the gateway starts talking to it.
+ExecStartPre=/bin/sleep 5
+ExecStart=/usr/local/bin/DMRGateway /etc/mmdvm/DMRGateway-%i.ini
+Restart=on-failure
+RestartSec=5

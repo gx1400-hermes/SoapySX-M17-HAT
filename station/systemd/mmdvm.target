@@ -1,0 +1,8 @@
+[Unit]
+Description=MMDVM radio stack on the SX1255 HAT (transmits)
+Documentation=file:///usr/share/dixiedmr/STATION.md
+ConditionPathExists=/etc/mmdvm/MMDVM-Multi.ini
+# dixiedmr-configure lists the channel services in mmdvm.target.d/channels.conf
+
+[Install]
+WantedBy=multi-user.target

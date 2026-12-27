@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""Select the SX1255 HAT overlay that Armbian loads at boot.
+
+  dixiedmr-hat status
+  dixiedmr-hat enable m17 | sxceiver-v1.0 | sxceiver-v1.1
+  dixiedmr-hat disable
+
+'enable' first applies the overlay to this kernel's device tree offline with
+dixiedmr-validate-overlay, and changes nothing if that fails. The previous
+/boot/armbianEnv.txt is kept as armbianEnv.txt.dixiedmr-backup.
+"""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+PROFILES = {"m17": "sx1255_m17_cubie_a7z", "sxceiver-v1.0": "sx1255_v1_0_cubie_a7z", "sxceiver-v1.1": "sx1255_cubie_a7z"}
+BOOT = Path("/boot")
+STAGED = Path("/usr/share/dixiedmr/overlays")
+VALIDATOR = "/usr/local/sbin/dixiedmr-validate-overlay"
+
+
+def edit(text, overlay):
+    """armbianEnv.txt text with only `overlay` (or none) of ours in user_overlays."""
+    ours, found, lines = set(PROFILES.values()), False, []
+    for line in text.splitlines():
+        if line.startswith("user_overlays="):
+            if found:
+                raise SystemExit("error: armbianEnv.txt has more than one user_overlays line")
+            found = True
+            names = [name for name in line.split("=", 1)[1].split() if name not in ours]
+            names += [overlay] if overlay else []
+            if not names:
+                continue
+            line = "user_overlays=" + " ".join(names)
+        lines.append(line)
+    if overlay and not found:
+        lines.append(f"user_overlays={overlay}")
+    return "\n".join(lines) + "\n"
+
+
+def base_dtb(text):
+    match = re.search(r"^fdtfile=(\S+)$", text, re.M)
+    if not match:
+        raise SystemExit("error: no fdtfile in armbianEnv.txt")
+    return BOOT / "dtb" / match.group(1)
+
+
+def replace(path, data):
+    temporary = path.with_name(path.name + ".tmp")
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
+def main(argv):
+    env = BOOT / "armbianEnv.txt"
+    if argv == ["status"]:
+        match = re.search(r"^user_overlays=(.*)$", env.read_text(), re.M)
+        names = match.group(1).split() if match else []
+        print("selected:", next((k for k, v in PROFILES.items() if v in names), "none"))
+        print("active in the running system:", "yes" if Path("/proc/device-tree/sx1255-hat-wiring").exists() else "no")
+        return 0
+    if argv == ["disable"]:
+        overlay = None
+    elif len(argv) == 2 and argv[0] == "enable" and argv[1] in PROFILES:
+        overlay = PROFILES[argv[1]]
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        raise SystemExit("error: run with sudo")
+    old = env.read_text()
+    new = edit(old, overlay)
+    if overlay:
+        check = subprocess.run([VALIDATOR, argv[1], "--base-dtb", str(base_dtb(old))], capture_output=True, text=True)
+        if check.returncode:
+            raise SystemExit(f"error: the overlay does not fit this kernel; nothing changed\n{check.stdout}{check.stderr}")
+        target = BOOT / "overlay-user"
+        target.mkdir(exist_ok=True)
+        replace(target / f"{overlay}.dtbo", (STAGED / f"{overlay}.dtbo").read_bytes())
+    if new != old:
+        shutil.copy2(env, env.with_name("armbianEnv.txt.dixiedmr-backup"))
+        replace(env, new.encode())
+    os.sync()
+    print(f"{'enabled ' + argv[1] if overlay else 'disabled'}. Power off, fit or remove the HAT, then start the board again.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

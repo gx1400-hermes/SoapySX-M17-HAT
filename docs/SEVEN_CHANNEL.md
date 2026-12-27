@@ -4,6 +4,10 @@ One MMDVM-Multi process owns the SX1255. Seven MMDVM-IQ and seven MMDVM-Host
 processes connect through unique UDP port pairs. RF network gateways are
 disabled in the supplied templates.
 
+To run the channels as a station that starts at boot, with a network gateway
+per channel and any mix of M17, DMR, P25, YSF and FM, use the
+[station layer](../station/README.md) instead of the supervisor below.
+
 | Channel | Mode | Offset from channel 1 | Default RX | Default TX |
 |---:|:---:|---:|---:|---:|
 | 1 | DMR | 0 kHz | 431.500 MHz | 446.500 MHz |
