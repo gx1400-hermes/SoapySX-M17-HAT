@@ -71,8 +71,9 @@ radio.
 
 Set `usrp = yes` in the FM channel's section. The first FM channel's FMGateway
 then uses the AllStarLink `chan_usrp` defaults on this machine: it listens on
-UDP 34001 and sends to UDP 32001 on 127.0.0.1. The AllStarLink node itself, the
-ASL3 install and its `rpt.conf`, is not part of this layer yet.
+UDP 34001 and sends to UDP 32001 on 127.0.0.1. For the node's `rpt.conf`, a
+node on another machine and the FM audio levels from a working station, see
+[AllStar on the FM channel](allstar/README.md).
 
 ## Status
 
