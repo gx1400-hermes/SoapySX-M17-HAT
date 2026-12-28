@@ -1,0 +1,29 @@
+; AllStarLink (ASL3) node for the FM channel's FMGateway, linked over chan_usrp.
+; Add these stanzas to /etc/asterisk/rpt.conf, change the node number, the ID
+; and the address, then restart Asterisk. [node-main] is the template that
+; ASL3's own rpt.conf already defines.
+;
+; The rxchannel line is FMGateway's address, then FMGateway's [USRP Network]
+; LocalPort and RemotePort. With FMGateway on the same machine as the node,
+; and the station layer's defaults (LocalPort=34001, RemotePort=32001), use
+;   rxchannel = USRP/127.0.0.1:34001:32001
+; With FMGateway on another machine that listens on 32001 and sends to 34001:
+;   rxchannel = USRP/<FMGateway's address>:32001:34001
+
+[NODE](node-main)                         ; your AllStarLink node number
+rxchannel = USRP/127.0.0.1:34001:32001    ; see the note above
+statpost_url = http://stats.allstarlink.org/uhandler
+duplex = 2                                ; full duplex, the node repeats audio
+idrecording = |iN0CALL                    ; your callsign, sent in Morse
+hangtime = 1500                           ; squelch tail in ms
+althangtime = 1500
+wait_times = wait-times-fm-usrp
+; startup_macro = *3NNNNNN                ; optional: link another node at startup
+
+; Shorter waits than ASL3's defaults, so courtesy tones and telemetry don't
+; step on the start of the next transmission over the FM channel.
+[wait-times-fm-usrp]
+telemwait = 300
+idwait = 500
+unkeywait = 250
+calltermwait = 1000
